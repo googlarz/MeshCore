@@ -1,4 +1,5 @@
 #include "MyMesh.h"
+#include "RoomACL.h"
 #include <helpers/UTF8Helpers.h>
 #include <algorithm>
 
@@ -151,7 +152,7 @@ File MyMesh::openAppend(const char *fname) {
 }
 
 int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t *payload,
-                          size_t payload_len) {
+                          size_t payload_len, int flood_path_bytes) {
   // uint32_t now = getRTCClock()->getCurrentTimeUnique();
   // memcpy(reply_data, &now, 4);   // response packets always prefixed with timestamp
   memcpy(reply_data, &sender_timestamp, 4); // reflect sender_timestamp back in response packet (kind of like a 'tag')
@@ -211,14 +212,7 @@ int MyMesh::handleRequest(ClientInfo *sender, uint32_t sender_timestamp, uint8_t
     uint8_t res1 = payload[1];   // reserved for future  (extra query params)
     uint8_t res2 = payload[2];
     if (res1 == 0 && res2 == 0) {
-      uint8_t ofs = 4;
-      for (int i = 0; i < acl.getNumClients() && ofs + 7 <= sizeof(reply_data) - 4; i++) {
-        auto c = acl.getClientByIdx(i);
-        if (!c->isAdmin()) continue;  // skip non-Admin entries
-        memcpy(&reply_data[ofs], c->id.pub_key, 6); ofs += 6;  // just 6-byte pub_key prefix
-        reply_data[ofs++] = c->permissions;
-      }
-      return ofs;
+      return writeRoomAccessList(acl, reply_data, 4, maxAccessListReply(flood_path_bytes));
     }
   }
   return 0; // unknown command
@@ -363,25 +357,22 @@ void MyMesh::onAnonDataRecv(mesh::Packet *packet, const uint8_t *secret, const m
         }
       }
 
-      client = acl.putClient(sender, 0);  // add to known clients (if not already known)
-      if (client == NULL) return;
-
-      if (sender_timestamp <= client->last_timestamp) {
-        MESH_DEBUG_PRINTLN("possible replay attack!");
+      client = roomPasswordLogin(acl, sender, perm, sender_timestamp);
+      if (client == NULL) {
+        MESH_DEBUG_PRINTLN("Login refused: replay, or client table full");
         return;
       }
 
       MESH_DEBUG_PRINTLN("Login success!");
-      client->last_timestamp = sender_timestamp;
       client->extra.room.sync_since = sender_sync_since;
       client->extra.room.pending_ack = 0;
       client->extra.room.push_failures = 0;
 
-      client->permissions &= ~0x03;
-      client->permissions |= perm;
       memcpy(client->shared_secret, secret, PUB_KEY_SIZE);
 
-      dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+      if (perm == PERM_ACL_ADMIN) {   // keep number of FS writes to a minimum
+        dirty_contacts_expiry = futureMillis(LAZY_CONTACTS_WRITE_DELAY);
+      }
     }
     client->last_activity = getRTCClock()->getCurrentTime();
 
@@ -592,7 +583,8 @@ void MyMesh::onPeerDataRecv(mesh::Packet *packet, uint8_t type, int sender_idx, 
           }
         }
       } else {
-        int reply_len = handleRequest(client, sender_timestamp, &data[4], len - 4);
+        int flood_path_bytes = packet->isRouteFlood() ? packet->getPathByteLen() : 0;
+        int reply_len = handleRequest(client, sender_timestamp, &data[4], len - 4, flood_path_bytes);
         if (reply_len > 0) { // valid command
           if (packet->isRouteFlood()) {
             // let this sender know path TO here, so they can use sendDirect(), and ALSO encode the response
@@ -1005,10 +997,6 @@ void MyMesh::handleCommand(uint32_t sender_timestamp, char *command, char *reply
   }
 }
 
-bool MyMesh::saveFilter(ClientInfo* client) {
-  return client->isAdmin();    // only save Admins
-}
-
 void MyMesh::loop() {
   mesh::Mesh::loop();
 
@@ -1083,7 +1071,7 @@ void MyMesh::loop() {
 
   // is pending dirty contacts write needed?
   if (dirty_contacts_expiry && millisHasNowPassed(dirty_contacts_expiry)) {
-    acl.save(_fs, MyMesh::saveFilter);
+    saveRoomACL(acl, _fs);
     dirty_contacts_expiry = 0;
   }
 
