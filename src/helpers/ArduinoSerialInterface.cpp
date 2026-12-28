@@ -1,5 +1,10 @@
 #include "ArduinoSerialInterface.h"
 
+#ifdef SERIAL_IS_HWCDC
+  #include <hal/usb_serial_jtag_ll.h>
+  #define HWCDC_TX_RING_SIZE  256   // as allocated by HWCDC::begin()
+#endif
+
 #define RECV_STATE_IDLE        0
 #define RECV_STATE_HDR_FOUND   1
 #define RECV_STATE_LEN1_FOUND  2
@@ -33,8 +38,25 @@ size_t ArduinoSerialInterface::writeFrame(const uint8_t src[], size_t len) {
   hdr[2] = (len >> 8);    // MSB
 
   _serial->write(hdr, 3);
-  return _serial->write(src, len);
+  size_t written = _serial->write(src, len);
+#ifdef SERIAL_IS_HWCDC
+  _zlp_due = (_serial == &Serial);
+#endif
+  return written;
 }
+
+#ifdef SERIAL_IS_HWCDC
+// A host holds back a transfer ending in a full 64 byte USB packet until a short or zero length
+// packet follows, and HWCDC never sends one. Once all queued data has left, flushing the empty
+// FIFO does. Never waits: while the host is not reading, this just tries again on a later loop.
+void ArduinoSerialInterface::loop() {
+  // ring first: the interrupt may move its last packet to the FIFO between the two checks
+  if (_zlp_due && _serial->availableForWrite() >= HWCDC_TX_RING_SIZE && usb_serial_jtag_ll_txfifo_writable()) {
+    usb_serial_jtag_ll_txfifo_flush();
+    _zlp_due = false;
+  }
+}
+#endif
 
 size_t ArduinoSerialInterface::checkRecvFrame(uint8_t dest[]) {
   while (_serial->available()) {
