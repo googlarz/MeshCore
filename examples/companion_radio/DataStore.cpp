@@ -557,6 +557,7 @@ bool DataStore::putBlobByKey(const uint8_t key[], int key_len, const uint8_t src
 bool DataStore::deleteBlobByKey(const uint8_t key[], int key_len) {
   return true; // this is just a stub on NRF52/STM32 platforms
 }
+void DataStore::limitBlobs(DataStoreHost* host) { }  // the blob file has a fixed size
 #else
 inline void makeBlobPath(const uint8_t key[], int key_len, char* path, size_t path_size) {
   char fname[18];
@@ -584,6 +585,17 @@ bool DataStore::putBlobByKey(const uint8_t key[], int key_len, const uint8_t src
   char path[64];
   makeBlobPath(key, key_len, path, sizeof(path));
 
+#if defined(ESP32)
+  if (_limit_blobs) {
+    forgetBlob(key);
+    if (_num_blobs == SMALL_FS_MAX_BLOBS) {  // make room BEFORE writing
+      removeBlobFile(_blob_keys[0]);
+      forgetBlob(_blob_keys[0]);
+    }
+    memcpy(_blob_keys[_num_blobs++], key, 8);
+  }
+#endif
+
   File f = openWrite(_fs, path);
   if (f) {
     int n = f.write(src_buf, len);
@@ -592,6 +604,9 @@ bool DataStore::putBlobByKey(const uint8_t key[], int key_len, const uint8_t src
 
     _fs->remove(path); // blob was only partially written!
   }
+#if defined(ESP32)
+  forgetBlob(key);  // no file, don't count it
+#endif
   return false; // error
 }
 
@@ -600,7 +615,71 @@ bool DataStore::deleteBlobByKey(const uint8_t key[], int key_len) {
   makeBlobPath(key, key_len, path, sizeof(path));
 
   _fs->remove(path);
+#if defined(ESP32)
+  forgetBlob(key);
+#endif
   
   return true; // return true even if file did not exist
 }
+
+#if defined(ESP32)
+void DataStore::forgetBlob(const uint8_t key[]) {
+  for (int i = 0; i < _num_blobs; i++) {
+    if (memcmp(_blob_keys[i], key, 8) == 0) {
+      _num_blobs--;
+      memmove(_blob_keys[i], _blob_keys[i + 1], (_num_blobs - i) * 8);
+      return;
+    }
+  }
+}
+
+void DataStore::removeBlobFile(const uint8_t key[]) {
+  char path[64];
+  makeBlobPath(key, 8, path, sizeof(path));
+  _fs->remove(path);
+}
+
+// keep the blobs of the most recently heard contacts, delete the rest
+void DataStore::limitBlobs(DataStoreHost* host) {
+  _limit_blobs = SPIFFS.totalBytes() < SMALL_FS_BYTES;
+  if (!_limit_blobs) return;
+  File root = openRead("/bl");
+  if (!root) return;
+
+  uint32_t heard[SMALL_FS_MAX_BLOBS];  // parallel to _blob_keys, ascending
+  _num_blobs = 0;
+  for (File f = root.openNextFile(); f; f = root.openNextFile()) {
+    uint8_t key[8];
+    bool is_blob = mesh::Utils::fromHex(key, sizeof(key), f.name());
+    f.close();
+    if (!is_blob) continue;
+
+    uint32_t lastmod = 0;  // no such contact
+    ContactInfo c;
+    for (uint32_t i = 0; host->getContactForSave(i, c); i++) {
+      if (memcmp(c.id.pub_key, key, sizeof(key)) == 0) { lastmod = c.lastmod; break; }
+    }
+
+    if (_num_blobs == SMALL_FS_MAX_BLOBS) {
+      if (lastmod <= heard[0]) {
+        removeBlobFile(key);
+        continue;
+      }
+      removeBlobFile(_blob_keys[0]);
+      forgetBlob(_blob_keys[0]);
+      memmove(heard, &heard[1], _num_blobs * sizeof(heard[0]));
+    }
+    int pos = _num_blobs;
+    while (pos > 0 && heard[pos - 1] > lastmod) pos--;
+    memmove(&heard[pos + 1], &heard[pos], (_num_blobs - pos) * sizeof(heard[0]));
+    memmove(_blob_keys[pos + 1], _blob_keys[pos], (_num_blobs - pos) * 8);
+    heard[pos] = lastmod;
+    memcpy(_blob_keys[pos], key, 8);
+    _num_blobs++;
+  }
+  root.close();
+}
+#else
+void DataStore::limitBlobs(DataStoreHost* host) { }
+#endif
 #endif

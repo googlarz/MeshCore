@@ -13,6 +13,12 @@ public:
   virtual bool getChannelForSave(uint8_t channel_idx, ChannelDetails& ch) =0;
 };
 
+#if defined(ESP32)
+  // small filesystems (min_spiffs.csv = 128 kB) can't hold an advert blob per contact as well as the contacts file
+  #define SMALL_FS_BYTES      (512*1024)
+  #define SMALL_FS_MAX_BLOBS  20
+#endif
+
 class DataStore {
   FILESYSTEM* _fs;
   FILESYSTEM* _fsExtra;
@@ -22,6 +28,13 @@ class DataStore {
   void loadPrefsInt(const char *filename, NodePrefs& prefs);
 #if defined(NRF52_PLATFORM) || defined(STM32_PLATFORM)
   void checkAdvBlobFile();
+#endif
+#if defined(ESP32)
+  uint8_t _blob_keys[SMALL_FS_MAX_BLOBS][8];  // blobs on a small FS, least recently heard first
+  uint8_t _num_blobs = 0;
+  bool _limit_blobs = false;
+  void forgetBlob(const uint8_t key[]);
+  void removeBlobFile(const uint8_t key[]);
 #endif
 
 public:
@@ -43,6 +56,7 @@ public:
   uint8_t getBlobByKey(const uint8_t key[], int key_len, uint8_t dest_buf[]);
   bool putBlobByKey(const uint8_t key[], int key_len, const uint8_t src_buf[], uint8_t len);
   bool deleteBlobByKey(const uint8_t key[], int key_len);
+  void limitBlobs(DataStoreHost* host);
   File openRead(const char* filename);
   File openRead(FILESYSTEM* fs, const char* filename);
   bool removeFile(const char* filename);
